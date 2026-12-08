@@ -25,8 +25,46 @@ def depth_metrics(pred, gt, median_scaling=True, min_depth=MIN_DEPTH, max_depth=
     Raises ValueError for shape mismatch, no valid pixel, or non-finite pred on a valid pixel.
     """
     # TODO 3: write your code here (see README).
-    raise NotImplementedError("TODO 3")
+    pred = np.asarray(pred, dtype=float)
+    gt = np.asarray(gt, dtype=float)
 
+    if pred.shape != gt.shape:
+        raise ValueError("Shape mismatch")
+
+    mask = valid_mask(gt, min_depth, max_depth)
+
+    p = pred[mask]
+    g = gt[mask]
+
+    if g.size == 0:
+        raise ValueError("No valid pixel")
+
+    if not np.all(np.isfinite(p)):
+        raise ValueError("Non-finite prediction")
+
+    p = np.maximum(p, min_depth)
+
+    scale = 1.0
+
+    if median_scaling:
+        scale = np.median(g) / np.median(p)
+        p = p * scale
+
+    p = np.clip(p, min_depth, max_depth)
+
+    diff = p - g
+    ratio = np.maximum(p / g, g / p)
+
+    return {
+        "abs_rel": np.mean(np.abs(diff) / g),
+        "sq_rel": np.mean(diff**2 / g),
+        "rmse": np.sqrt(np.mean(diff**2)),
+        "delta1": np.mean(ratio < 1.25),
+        "delta2": np.mean(ratio < 1.25**2),
+        "delta3": np.mean(ratio < 1.25**3),
+        "scale": float(scale),
+        "pixels": int(g.size)
+    }
 
 def fit_scale_shift(pred, gt, space="depth", min_depth=MIN_DEPTH, max_depth=MAX_DEPTH):
     """Least-squares scale s and shift t on valid GT pixels, then return the aligned DEPTH map.
@@ -40,8 +78,54 @@ def fit_scale_shift(pred, gt, space="depth", min_depth=MIN_DEPTH, max_depth=MAX_
     Raises ValueError for an unknown space or no valid pixel.
     """
     # TODO 4: write your code here (see README).
-    raise NotImplementedError("TODO 4")
+    pred = np.asarray(pred, dtype=float)
+    gt = np.asarray(gt, dtype=float)
 
+    if space not in ("depth", "disparity"):
+        raise ValueError("Unknown space")
+
+    if pred.shape != gt.shape:
+        raise ValueError("Shape mismatch")
+
+    mask = valid_mask(gt, min_depth, max_depth)
+
+    p = pred[mask]
+    g = gt[mask]
+
+    if g.size == 0:
+        raise ValueError("No valid pixel")
+
+    # 1. Determine the regression target
+    if space == "depth":
+        target = g
+    else:
+        target = 1 / g
+
+    # 2. Estimate scale and shift
+    if np.all(p == p[0]):
+        s = 1.0
+        t = np.mean(target - p)
+
+    else:
+        A = np.column_stack((p, np.ones_like(p)))
+
+        s, t = np.linalg.lstsq(
+            A, target, rcond=None
+        )[0]
+
+    # 3. Apply alignment to the entire prediction
+    aligned = s * pred + t
+
+    # 4. Convert to depth and clip
+    if space == "disparity":
+        aligned = np.clip(
+            aligned, 1 / max_depth, 1 / min_depth
+        )
+        aligned = 1 / aligned
+
+    aligned = np.clip(aligned, min_depth, max_depth)
+
+    return aligned, float(s), float(t)
 
 def evaluate_all(pred, gt, kind):
     """Score one prediction with every alignment rule (provided).
@@ -74,4 +158,37 @@ def xyz_error(pred, gt, K, min_depth=MIN_DEPTH, max_depth=MAX_DEPTH):
     mismatch or when no pixel can be scored.
     """
     # TODO 8: write your code here (see README).
-    raise NotImplementedError("TODO 8")
+    pred = np.asarray(pred, dtype=float)
+    gt = np.asarray(gt, dtype=float)
+
+    if pred.shape != gt.shape:
+        raise ValueError("Shape mismatch")
+
+    mask = valid_mask(gt, min_depth, max_depth)
+    mask &= np.isfinite(pred)
+
+    v, u = np.where(mask)
+
+    if u.size == 0:
+        raise ValueError("No valid pixel")
+
+    fx, fy = K[0, 0], K[1, 1]
+    cx, cy = K[0, 2], K[1, 2]
+
+    # 1. Calculate the camera ray for each pixel
+    rx = (u - cx) / fx
+    ry = (v - cy) / fy
+
+    ray_norm = np.sqrt(rx**2 + ry**2 + 1)
+
+    # 2. Calculate the depth error
+    depth_error = np.abs(pred[mask] - gt[mask])
+
+    # 3. Convert depth error into 3D Euclidean error
+    error = depth_error * ray_norm
+
+    return {
+        "xyz_median_m": float(np.median(error)),
+        "xyz_p95_m": float(np.percentile(error, 95)),
+        "pixels": int(error.size)
+    }

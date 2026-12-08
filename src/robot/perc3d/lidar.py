@@ -24,8 +24,100 @@ def ground_plane(points, seed=0, threshold=0.15, iterations=100, max_tilt=0.35):
     Raises ValueError for < 3 finite points, bad settings, or when no valid plane was found.
     """
     # TODO 5: write your code here (see README).
-    raise NotImplementedError("TODO 5")
+    points = np.asarray(points, dtype=float)[:, :3]
 
+    if (not np.isfinite(threshold) or threshold <= 0
+            or not isinstance(iterations, (int, np.integer))
+            or iterations < 1
+            or not 0 <= max_tilt <= np.pi / 2):
+        raise ValueError("Invalid settings")
+
+    # Only use finite XYZ points
+    finite = np.all(np.isfinite(points), axis=1)
+    xyz = points[finite]
+
+    if len(xyz) < 3:
+        raise ValueError("Not enough finite points")
+
+    rng = np.random.default_rng(seed)
+
+    best_count = 0
+    best_plane = None
+    best_mask = None
+
+    min_nz = np.cos(max_tilt)
+
+    # RANSAC
+    for _ in range(iterations):
+
+        idx = rng.choice(len(xyz), 3, replace=False)
+        p1, p2, p3 = xyz[idx]
+
+        normal = np.cross(p2 - p1, p3 - p1)
+
+        norm = np.linalg.norm(normal)
+
+        # Skip degenerate triangles
+        if norm < 1e-12:
+            continue
+
+        normal = normal / norm
+
+        # Reject walls and excessively tilted planes
+        if abs(normal[2]) < min_nz:
+            continue
+
+        # Ensure normal points upward
+        if normal[2] < 0:
+            normal = -normal
+
+        d = -normal @ p1
+
+        mask = np.abs(xyz @ normal + d) <= threshold
+
+        count = np.count_nonzero(mask)
+
+        # Strict > ensures first plane wins ties
+        if count > best_count:
+            best_count = count
+            best_plane = np.r_[normal, d]
+            best_mask = mask
+
+    if best_plane is None:
+        raise ValueError("No valid plane found")
+
+    # SVD refinement
+    inliers = xyz[best_mask]
+
+    centroid = inliers.mean(axis=0)
+
+    centered = inliers - centroid
+
+    _, _, Vt = np.linalg.svd(
+        centered, full_matrices=False
+    )
+
+    normal = Vt[-1]
+
+    if normal[2] < 0:
+        normal = -normal
+
+    # Only accept refinement within tilt constraint
+    if normal[2] >= min_nz:
+
+        d = -normal @ centroid
+
+        best_plane = np.r_[normal, d]
+
+        best_mask = (
+            np.abs(xyz @ normal + d) <= threshold
+        )
+
+    # Restore mask to original point cloud size
+    ground_mask = np.zeros(len(points), dtype=bool)
+    ground_mask[finite] = best_mask
+
+    return best_plane, ground_mask
 
 def dbscan(points, eps=0.6, min_points=5):
     """DBSCAN labels (-1 = noise). Provided.
@@ -77,8 +169,30 @@ def cluster_boxes(points, labels):
     Boxes are ordered by increasing label; returns a list of 7-float lists.
     """
     # TODO 6: write your code here (see README).
-    raise NotImplementedError("TODO 6")
+    points = np.asarray(points, dtype=float)
+    labels = np.asarray(labels)
 
+    boxes = []
+
+    for label in np.unique(labels):
+
+        # Ignore noise points
+        if label == -1:
+            continue
+
+        cluster = points[labels == label, :3]
+
+        lo = np.min(cluster, axis=0)
+        hi = np.max(cluster, axis=0)
+
+        center = (lo + hi) / 2
+        dimensions = hi - lo
+
+        box = np.r_[center, dimensions, 0.0]
+
+        boxes.append(box.tolist())
+
+    return boxes
 
 def match(scores, threshold):
     """One-to-one matching: maximum number of pairs with score >= threshold, then maximum score.
@@ -148,8 +262,43 @@ def evaluate_boxes(pred, truth, iou_threshold=0.3):
     Returns dict tp, fp, fn, precision, recall, mean_iou (mean IoU of matched pairs, 0.0 if none).
     """
     # TODO 7: write your code here (see README).
-    raise NotImplementedError("TODO 7")
+    n_truth = len(truth)
+    n_pred = len(pred)
 
+    # Pairwise IoU matrix
+    scores = np.zeros((n_truth, n_pred))
+
+    for i, gt_box in enumerate(truth):
+        for j, pred_box in enumerate(pred):
+
+            scores[i, j] = bev_iou(gt_box, pred_box)
+
+    # One-to-one matching
+    pairs = match(scores, iou_threshold)
+
+    # Detection metrics
+    tp = len(pairs)
+    fp = n_pred - tp
+    fn = n_truth - tp
+
+    precision = tp / n_pred if n_pred else 0.0
+    recall = tp / n_truth if n_truth else 0.0
+
+    matched_ious = [scores[i, j] for i, j in pairs]
+
+    mean_iou = (
+        float(np.mean(matched_ious))
+        if matched_ious else 0.0
+    )
+
+    return {
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "precision": precision,
+        "recall": recall,
+        "mean_iou": mean_iou
+    }
 
 def detect(points, seed=0, threshold=0.15, eps=0.6, min_points=5, max_range=40.0, ground="ransac"):
     """Full pipeline (provided): crop to max_range in BEV, remove ground, cluster, box.
